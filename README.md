@@ -24,6 +24,12 @@ Run Blender recipes with `blender.py run scripts/recipe.py`.
 `blender.py install` finds the installed app on macOS or caches the shared
 pinned release on Linux x64. Discovery validates the pinned version.
 
+Run SolidCraft with `solidcraft.py cli ARGS...`, which replaces itself with the
+pinned `solidcraft-cli`: `cli run script.json --out part.step` builds a command
+script and `cli mcp --headless` serves MCP over stdio. `solidcraft.py install`
+finds the installed app on macOS or caches the checksum-verified release on Linux
+x86_64 and aarch64.
+
 `openscad.py` installs, formats, lints, and exports SCAD; `mesh.py` validates and
 combines STL. `bambu_studio.py` installs Studio, inspects/packages projects,
 analyzes G-code, and builds authored print jobs. Its `install` command reuses an

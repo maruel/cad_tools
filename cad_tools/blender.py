@@ -1,15 +1,14 @@
 """Install official Blender releases and invoke headless project recipes."""
 
-import hashlib
 import os
 import platform
 import re
 import shutil
 import subprocess
 import tarfile
-import urllib.request
 from pathlib import Path
 
+from cad_tools.download import download_verified, published_sha256
 from cad_tools.execution import headless_command
 from cad_tools.workspace import workspace_root
 
@@ -76,31 +75,12 @@ def install() -> Path:
         series = VERSION.rsplit(".", 1)[0]
         base_url = f"https://download.blender.org/release/Blender{series}"
         archive_name = f"{name}.tar.xz"
-        checksum_request = urllib.request.Request(
-            f"{base_url}/blender-{VERSION}.sha256", headers={"User-Agent": "cad-tools"}
-        )
-        with urllib.request.urlopen(checksum_request, timeout=60) as response:
-            checksums = response.read(64 * 1024 + 1)
-        if len(checksums) > 64 * 1024:
-            raise ValueError("Blender checksum file exceeds 64 KiB")
-        matches = re.findall(
-            rf"^([a-f0-9]{{64}})\s+{re.escape(archive_name)}$", checksums.decode("ascii"), re.MULTILINE
-        )
-        if len(matches) != 1:
-            raise ValueError(f"Expected one published checksum for {archive_name}")
-        digest = hashlib.sha256()
         archive_path = staging / archive_name
-        print(f"Downloading {base_url}/{archive_name}", flush=True)
-        archive_request = urllib.request.Request(f"{base_url}/{archive_name}", headers={"User-Agent": "cad-tools"})
-        with (
-            urllib.request.urlopen(archive_request, timeout=60) as response,
-            archive_path.open("wb") as output,
-        ):
-            while chunk := response.read(1024 * 1024):
-                digest.update(chunk)
-                output.write(chunk)
-        if digest.hexdigest() != matches[0]:
-            raise ValueError("Blender archive checksum does not match the official release")
+        download_verified(
+            f"{base_url}/{archive_name}",
+            archive_path,
+            published_sha256(f"{base_url}/blender-{VERSION}.sha256", archive_name),
+        )
         with tarfile.open(archive_path) as archive:
             archive.extractall(staging, filter="data")
         extracted = staging / name
