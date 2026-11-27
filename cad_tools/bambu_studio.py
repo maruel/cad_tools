@@ -124,7 +124,7 @@ def release_asset() -> Asset:
     pattern = (
         rf"Bambu_Studio_mac-{re.escape(tag)}-\d+\.dmg"
         if platform.system() == "Darwin"
-        else rf"BambuStudio_ubuntu24\.04-{re.escape(tag)}-\d+\.AppImage"
+        else rf"BambuStudio_ubu24-{re.escape(tag)}-\d+\.AppImage"
     )
     assets = [
         Asset(a["name"], a["browser_download_url"], a["size"], a.get("digest"))
