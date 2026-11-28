@@ -47,6 +47,9 @@ class FilamentRef:
 
 type PrintSettings = dict[str, str | FilamentRef]
 SUPPORT_MATERIAL_KEYS = {"support_filament", "support_interface_filament"}
+# Studio's assemble-list part subtypes: a modifier prints nothing and applies its
+# part settings to the host volumes it overlaps.
+PART_SUBTYPES = ("normal_part", "modifier_part")
 
 
 def read_settings(settings: dict[str, object]) -> PrintSettings:
@@ -86,6 +89,8 @@ class PrintObject:
     y: float
     assembly: int = 0
     print_params: PrintSettings = field(default_factory=dict)
+    subtype: str = "normal_part"
+    part_params: PrintSettings = field(default_factory=dict)  # This part's own region settings.
 
     def bambu(self, directory: Path, print_params: PrintSettings, filaments: list[FilamentRef]) -> dict[str, object]:
         result = {
@@ -96,8 +101,13 @@ class PrintObject:
             "pos_y": [self.y],
             "assemble_index": [self.assembly],
         }
+        if self.subtype != "normal_part":
+            result["subtype"] = self.subtype
         if not self.assembly:
             result["print_params"] = native_settings(print_params | self.print_params, filaments)
+        elif self.part_params:
+            # BambuStudio.cpp applies an assembled entry's params to its own volume only.
+            result["print_params"] = native_settings(self.part_params, filaments)
         return result
 
 
@@ -292,6 +302,8 @@ class PrintJob:
 class JobPart:
     path: str
     filament: FilamentRef
+    subtype: str = "normal_part"
+    print_params: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -350,9 +362,17 @@ def read_job(path: Path) -> PrintJob:
             )
             if not group.parts or not group.placements_xy:
                 raise ValueError("Print objects require parts and placements")
+            hosts = [part for part in group.parts if part.subtype == "normal_part"]
             for part in group.parts:
                 if part.filament not in references:
                     raise ValueError(f"Unknown part material: {part.filament}")
+                if part.subtype not in PART_SUBTYPES:
+                    raise ValueError(f"Unknown part subtype: {part.subtype}")
+                if (part.subtype != "normal_part" or part.print_params) and len(group.parts) == 1:
+                    raise ValueError(f"Part settings and modifiers need a multi-part object: {part.path}")
+                # Studio writes the object's extruder onto a modifier, so a different filament would recolor.
+                if part.subtype == "modifier_part" and (not hosts or part.filament != hosts[0].filament):
+                    raise ValueError(f"Modifier {part.path} must share its host part's filament")
             for xy in group.placements_xy:
                 if len(xy) != 2 or any(not math.isfinite(v) for v in xy):
                     raise ValueError(f"Invalid XY placement: {xy}")
@@ -365,6 +385,8 @@ def read_job(path: Path) -> PrintJob:
                         *xy,
                         assembly if len(group.parts) > 1 else 0,
                         params(group.print_params),
+                        part.subtype,
+                        params(part.print_params),
                     )
                     for part in group.parts
                 )
@@ -452,6 +474,7 @@ def read_layout(path: Path) -> PrintLayout:
                                 **obj,
                                 "filament": FilamentRef(**obj["filament"]),
                                 "print_params": read_settings(obj["print_params"]),
+                                "part_params": read_settings(obj["part_params"]),
                             }
                         )
                         for obj in row["objects"]
@@ -653,7 +676,7 @@ def validate_project(
         process_keys = (
             set(settings)
             | {key for p in plates for key in p.print_params}
-            | {key for p in plates for o in p.objects for key in o.print_params}
+            | {key for p in plates for o in p.objects for key in o.print_params | o.part_params}
         ) - {"extruder", "name"}
         root = ET.fromstring(archive_metadata(archive, "3D/3dmodel.model"))
         resources = {o.attrib["id"]: o for o in root.findall(f"{{{CORE}}}resources/{{{CORE}}}object")}
@@ -697,8 +720,6 @@ def validate_project(
                 components = resources[object_id].findall(f"{{{CORE}}}components/{{{CORE}}}component")
                 for part, component in zip(obj.findall("part"), components, strict=True):
                     info = metadata(part)
-                    if process_keys.intersection(info):
-                        raise ValueError("Color part has redundant print overrides")
                     source_name = info["source_file"]
                     observation = inspect_component(archive, component, items[object_id])
                     if observation.transform[:9] != [1, 0, 0, 0, 1, 0, 0, 0, 1]:
@@ -717,6 +738,12 @@ def validate_project(
                     ]
                     if len(matches) != 1 or observation.triangles != meshes[matches[0].path].triangles:
                         raise ValueError(f"Slicer changed mesh or placement: {source_name}")
+                    if part.get("subtype", "normal_part") != matches[0].subtype:
+                        raise ValueError(f"Slicer changed part subtype: {source_name}")
+                    # Reject redundant part overrides as well as lost part settings.
+                    part_overrides = {key: value for key, value in info.items() if key in process_keys}
+                    if not same_setting(part_overrides, native_settings(matches[0].part_params, job.references)):
+                        raise ValueError(f"Unexpected part print overrides on {source_name}: {part_overrides}")
                     actual_parts.append((matches[0].path, int(info.get("extruder", obj_meta.get("extruder", "0")))))
                     expected_overrides.append(
                         native_settings(plate.print_params | matches[0].print_params, job.references)
