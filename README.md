@@ -29,6 +29,10 @@ pinned `solidcraft-cli`: `cli run script.json --out part.step` builds a command
 script and `cli mcp --headless` serves MCP over stdio. `solidcraft.py install`
 finds the installed app on macOS or caches the checksum-verified release on Linux
 x86_64 and aarch64.
+Publish SolidCraft designs with `cad_tools.solidcraft.save_design(design,
+destination)`, which saves the timeline without the geometry cache that
+`cli run --save` keeps: a 44 MB textured design becomes 12 KB and rebuilds on
+open. It checks the saved document against the source's.
 
 `openscad.py` installs, formats, lints, and exports SCAD; `mesh.py` validates and
 combines STL. `bambu_studio.py` installs Studio, inspects/packages projects,

@@ -1,16 +1,19 @@
-"""Install official SolidCraft releases and locate the headless solidcraft-cli.
+"""Install official SolidCraft releases, locate the headless solidcraft-cli and save designs to publish.
 
 Linux release tarballs carry a statically linked solidcraft-cli that renders
 snapshots without a display. The macOS app bundles solidcraft-cli beside its
 GUI executable.
 """
 
+import json
 import os
 import platform
 import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
+import zipfile
 from pathlib import Path
 
 from cad_tools.download import download_verified, published_sha256
@@ -88,3 +91,42 @@ def install() -> Path:
         shutil.move(extracted, destination)
         shutil.rmtree(staging)
     return cli_path()
+
+
+def _document(design: Path) -> tuple[dict, set[str]]:
+    """Return a design's document and, for a container, the names of its entries."""
+    if not zipfile.is_zipfile(design):
+        return json.loads(design.read_text(encoding="utf-8")), set()
+    with zipfile.ZipFile(design) as archive:
+        container = json.loads(archive.read("container.json"))
+        if container.get("format") != "solidcraft-container/1":
+            raise ValueError(f"{design}: unknown container format {container.get('format')!r}")
+        return json.loads(archive.read("document.json")), set(archive.namelist())
+
+
+def save_design(design: Path, destination: Path) -> None:
+    """Save a design without its geometry cache, for publication.
+
+    `solidcraft-cli run --save` keeps each body's B-rep in the container: 44 MB
+    for a textured part whose timeline is 48 KB. Without it, opening rebuilds the
+    timeline. The saved document must match the source's, except the name, which
+    SolidCraft takes from the file name.
+    """
+    with tempfile.TemporaryDirectory(dir=workspace_root()) as scratch:
+        script = Path(scratch) / "save.json"
+        save = {"command": "file.save", "params": {"path": str(destination.resolve()), "cache": False}}
+        script.write_text(json.dumps({"commands": [save]}), encoding="utf-8")
+        result = subprocess.run(
+            [str(cli_path()), "run", str(script), "--in", str(design), "--quiet"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+    if result.returncode:
+        raise ValueError(f"Saving {design} as {destination} failed:\n{result.stdout}{result.stderr}")
+    source, _ = _document(design)
+    saved, entries = _document(destination)
+    if entries != {"container.json", "document.json"}:
+        raise ValueError(f"{destination}: expected only the design document, found {sorted(entries)}")
+    if {**source, "name": saved.get("name")} != saved:
+        raise ValueError(f"{destination}: the saved design differs from {design}")
