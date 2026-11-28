@@ -25,7 +25,7 @@ from cad_tools.execution import run
 from cad_tools.gcode import Material
 from cad_tools.metadata import archive_metadata
 from cad_tools.reports import dumps_report
-from cad_tools.stl import MeshInfo, validate_stl
+from cad_tools.stl import MeshInfo, rotate_stl, rotated_min_z, rotation_matrix, validate_stl
 from cad_tools.stock import Stock
 
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
@@ -91,6 +91,7 @@ class PrintObject:
     print_params: PrintSettings = field(default_factory=dict)
     subtype: str = "normal_part"
     part_params: PrintSettings = field(default_factory=dict)  # This part's own region settings.
+    rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)  # See JobObject.
 
     def bambu(self, directory: Path, print_params: PrintSettings, filaments: list[FilamentRef]) -> dict[str, object]:
         result = {
@@ -365,6 +366,9 @@ class JobObject:
     parts: list[JobPart]
     placements_xy: list[list[float]]
     print_params: PrintSettings = field(default_factory=dict)
+    # Degrees about the fixed X, then Y, then Z axes through the mesh origin. Every part turns
+    # together and rises by one amount, so the parts stay assembled and the lowest point keeps its height.
+    rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 def relative_path(value: str) -> str:
@@ -412,10 +416,15 @@ def read_job(path: Path) -> PrintJob:
                     "parts": [
                         JobPart(**{**part, "filament": FilamentRef(**part["filament"])}) for part in raw["parts"]
                     ],
+                    "rotation_deg": tuple(raw.get("rotation_deg", (0.0, 0.0, 0.0))),
                 }
             )
             if not group.parts or not group.placements_xy:
                 raise ValueError("Print objects require parts and placements")
+            if len(group.rotation_deg) != 3 or any(
+                not isinstance(v, int | float) or not math.isfinite(v) for v in group.rotation_deg
+            ):
+                raise ValueError(f"Invalid object rotation: {group.rotation_deg}")
             hosts = [part for part in group.parts if part.subtype == "normal_part"]
             for part in group.parts:
                 if part.filament not in references:
@@ -441,6 +450,7 @@ def read_job(path: Path) -> PrintJob:
                         params(group.print_params),
                         part.subtype,
                         params(part.print_params),
+                        group.rotation_deg,
                     )
                     for part in group.parts
                 )
@@ -986,6 +996,30 @@ def build_job(
         for profile, group in zip(filaments, job.native_overrides.filaments or [{} for _ in filaments], strict=True)
     ]
     studio_version_value = studio_version(studio)
+    if any(any(obj.rotation_deg) for plate in plates for obj in plate.objects):
+        # Studio keeps an identity build orientation here, so a turned object's meshes turn instead.
+        groups = {
+            (number, obj.assembly or obj.path): [
+                o for o in plate.objects if (o.assembly or o.path) == (obj.assembly or obj.path)
+            ]
+            for number, plate in enumerate(plates)
+            for obj in plate.objects
+        }
+        turns: dict[str, tuple[tuple[float, float, float], float]] = {}
+        unturned = rotation_matrix((0.0, 0.0, 0.0))
+        for group in groups.values():
+            degrees = group[0].rotation_deg
+            matrix = rotation_matrix(degrees)
+            lift = min(rotated_min_z(mesh_root / o.path, unturned) for o in group) - min(
+                rotated_min_z(mesh_root / o.path, matrix) for o in group
+            )
+            for obj in group:
+                if turns.setdefault(obj.path, (degrees, lift)) != (degrees, lift):
+                    raise ValueError(f"A mesh placed more than once needs one rotation: {obj.path}")
+        staged = validation / "meshes"
+        for path, (degrees, lift) in turns.items():
+            rotate_stl(mesh_root / path, staged / path, rotation_matrix(degrees), lift)
+        mesh_root = staged
     print_meshes = {
         obj.path: validate_stl(mesh_root / obj.path, require_one_shell=False)
         for plate in plates
