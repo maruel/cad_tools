@@ -70,15 +70,13 @@ def filament_setting_indices(settings: dict[str, object], key: str, slot: int) -
     # See PrintConfig.cpp and PresetBundle.cpp in Studio v02.08.02.61.
     if len(values) == count:
         return [slot]
-    if key in {"filament_flow_ratio", "filament_max_volumetric_speed"}:
-        owners = settings.get("filament_self_index")
-        if not isinstance(owners, list) or len(owners) != len(values):
-            raise ValueError(f"Missing hotend-variant ownership for {key}")
-        owners = [int(owner) for owner in owners]
-        if set(owners) != set(range(1, count + 1)):
-            raise ValueError(f"Invalid hotend-variant ownership for {key}")
-        return [index for index, owner in enumerate(owners) if owner == slot + 1]
-    raise ValueError(f"Expected per-filament setting array: {key}")
+    owners = settings.get("filament_self_index")
+    if not isinstance(owners, list) or len(owners) != len(values):
+        raise ValueError(f"Expected per-filament or per-hotend-variant setting array: {key}")
+    owners = [int(owner) for owner in owners]
+    if set(owners) != set(range(1, count + 1)):
+        raise ValueError(f"Invalid hotend-variant ownership for {key}")
+    return [index for index, owner in enumerate(owners) if owner == slot + 1]
 
 
 def metadata(element: ET.Element) -> dict[str, str]:
@@ -273,7 +271,11 @@ def package_project(
                 settings[key] = value * count
         settings.update(patch.project)
         overrides = patch.overrides
-        settings.update(overrides.process)
+        for key, value in overrides.process.items():
+            # A scalar process override sets every extruder and hotend variant of an array setting.
+            previous = settings.get(key)
+            broadcast = isinstance(previous, list) and not isinstance(value, list)
+            settings[key] = [value] * len(previous) if broadcast else value
         settings.update(overrides.printer)
         for index, group in enumerate(overrides.filaments):
             for key, value in group.items():

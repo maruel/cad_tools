@@ -7,7 +7,7 @@ import math
 import tomllib
 import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from cad_tools.bambu_profiles import Purge, configure_flush_volumes, resolve_profile, validate_flush_volumes
@@ -119,6 +119,15 @@ class LayerRange:
 
 
 @dataclass(frozen=True)
+class FilamentOverride:
+    """One filament's profile or native settings on one plate, such as an interface's hotter nozzle."""
+
+    filament: FilamentRef
+    overrides: dict[str, object] = field(default_factory=dict)
+    profile: str | None = None
+
+
+@dataclass(frozen=True)
 class PrintPlate:
     name: str
     objects: list[PrintObject]
@@ -127,10 +136,19 @@ class PrintPlate:
     prime_tower_xy: tuple[float, float] | None = None
     separate_interface_hotends: bool = False
     minimum_clearance_mm: float = 0.0
+    # A 3MF holds one printer configuration, so a job builds these only when it has one plate.
+    machine_profile: str | None = None
+    process_profile: str | None = None
+    process_overrides: PrintSettings = field(default_factory=dict)
+    project: dict[str, object] = field(default_factory=dict)
+    filament_overrides: list[FilamentOverride] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.minimum_clearance_mm) or self.minimum_clearance_mm < 0:
             raise ValueError("Plate clearance must be finite and nonnegative")
+        targets = [o.filament for o in self.filament_overrides]
+        if len(set(targets)) != len(targets):
+            raise ValueError(f"Plate {self.name}: filament overrides need distinct filaments")
 
 
 @dataclass(frozen=True)
@@ -280,6 +298,42 @@ class PrintJob:
             self.overrides.printer,
         )
 
+    def with_plate_printer(self) -> PrintJob:
+        """Fold a single plate's printer, process, project and filament settings into the job."""
+        if not any(
+            p.machine_profile or p.process_profile or p.process_overrides or p.project or p.filament_overrides
+            for p in self.plates
+        ):
+            return self
+        if len(self.plates) != 1:
+            raise ValueError("Plate printer settings need a single-plate job")
+        plate = self.plates[0]
+        by_ref = {o.filament: o for o in plate.filament_overrides}
+        filaments = [
+            replace(f, profile=o.profile or f.profile, overrides=f.overrides | o.overrides)
+            if (o := by_ref.get(f.reference))
+            else f
+            for f in self.filaments
+        ]
+        return replace(
+            self,
+            machine_profile=plate.machine_profile or self.machine_profile,
+            process_profile=plate.process_profile or self.process_profile,
+            overrides=replace(self.overrides, process=self.overrides.process | plate.process_overrides),
+            project=self.project | plate.project,
+            filaments=filaments,
+            plates=[
+                replace(
+                    plate,
+                    machine_profile=None,
+                    process_profile=None,
+                    process_overrides={},
+                    project={},
+                    filament_overrides=[],
+                )
+            ],
+        )
+
     def filament_for_part(self, path: str) -> Filament:
         references = {obj.filament for plate in self.plates for obj in plate.objects if obj.path == path}
         if len(references) != 1:
@@ -401,8 +455,25 @@ def read_job(path: Path) -> PrintJob:
             ):
                 raise ValueError("Layer ranges must be positive, contiguous and start at zero")
             previous = band.max_z_mm
+        filament_overrides = [
+            FilamentOverride(**{**o, "filament": FilamentRef(**o["filament"])})
+            for o in row.pop("filament_overrides", [])
+        ]
+        if any(o.filament not in references for o in filament_overrides):
+            raise ValueError(f"Unknown plate filament override: {[o.filament for o in filament_overrides]}")
+        profiles = (row.get("machine_profile"), row.get("process_profile"), *(o.profile for o in filament_overrides))
+        for path in profiles:
+            if path is not None:
+                relative_path(path)
         plate = PrintPlate(
-            **{**row, "objects": objects, "layer_ranges": ranges, "print_params": params(row.get("print_params", {}))}
+            **{
+                **row,
+                "objects": objects,
+                "layer_ranges": ranges,
+                "print_params": params(row.get("print_params", {})),
+                "process_overrides": params(row.get("process_overrides", {})),
+                "filament_overrides": filament_overrides,
+            }
         )
         if not plate.objects:
             raise ValueError("Empty print plate")
@@ -468,6 +539,7 @@ def read_layout(path: Path) -> PrintLayout:
                 **{
                     **row,
                     "print_params": read_settings(row["print_params"]),
+                    "process_overrides": read_settings(row.get("process_overrides", {})),
                     "objects": [
                         PrintObject(
                             **{
@@ -480,6 +552,10 @@ def read_layout(path: Path) -> PrintLayout:
                         for obj in row["objects"]
                     ],
                     "layer_ranges": [LayerRange(**band) for band in row["layer_ranges"]],
+                    "filament_overrides": [
+                        FilamentOverride(**{**o, "filament": FilamentRef(**o["filament"])})
+                        for o in row.get("filament_overrides", [])
+                    ],
                 }
             )
             for row in value["plates"]
@@ -565,6 +641,9 @@ def same_setting(actual: object, expected: object) -> bool:
         return actual.keys() == expected.keys() and all(same_setting(actual[k], v) for k, v in expected.items())
     if isinstance(actual, list) and isinstance(expected, list):
         return len(actual) == len(expected) and all(same_setting(a, b) for a, b in zip(actual, expected, strict=True))
+    if isinstance(actual, list) and isinstance(expected, str):
+        # A scalar override fills every extruder and hotend variant of an array setting.
+        return bool(actual) and all(same_setting(a, expected) for a in actual)
     if actual == expected:
         return True
     if isinstance(actual, str) and isinstance(expected, str):
@@ -889,6 +968,7 @@ def build_job(
     *,
     stock: list[Stock],
 ) -> SliceReport:
+    job = job.with_plate_printer()
     plan, stocks = resolve_job(job, stock)
     validation.mkdir(parents=True)
     directory.mkdir(parents=True, exist_ok=True)
