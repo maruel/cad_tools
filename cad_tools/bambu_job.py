@@ -180,6 +180,7 @@ class PrintPlate:
     process_overrides: PrintSettings = field(default_factory=dict)
     project: dict[str, object] = field(default_factory=dict)
     filament_overrides: list[FilamentOverride] = field(default_factory=list)
+    purge: JobPurge | None = None  # Sized for the plate's printer, such as one with fewer extruders.
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.minimum_clearance_mm) or self.minimum_clearance_mm < 0:
@@ -345,7 +346,12 @@ class PrintJob:
     def with_plate_printer(self) -> PrintJob:
         """Fold a single plate's printer, process, project and filament settings into the job."""
         if not any(
-            p.machine_profile or p.process_profile or p.process_overrides or p.project or p.filament_overrides
+            p.machine_profile
+            or p.process_profile
+            or p.process_overrides
+            or p.project
+            or p.filament_overrides
+            or p.purge
             for p in self.plates
         ):
             return self
@@ -365,6 +371,7 @@ class PrintJob:
             process_profile=plate.process_profile or self.process_profile,
             overrides=replace(self.overrides, process=self.overrides.process | plate.process_overrides),
             project=self.project | plate.project,
+            purge=plate.purge or self.purge,
             filaments=filaments,
             plates=[
                 replace(
@@ -374,6 +381,7 @@ class PrintJob:
                     process_overrides={},
                     project={},
                     filament_overrides=[],
+                    purge=None,
                 )
             ],
         )
@@ -521,6 +529,7 @@ def read_job(path: Path) -> PrintJob:
                 "print_params": params(row.get("print_params", {})),
                 "process_overrides": params(row.get("process_overrides", {})),
                 "filament_overrides": filament_overrides,
+                "purge": read_purge(row["purge"], references) if "purge" in row else None,
             }
         )
         if not plate.objects:
@@ -532,29 +541,33 @@ def read_job(path: Path) -> PrintJob:
         plates.append(plate)
     raw_overrides = value.pop("overrides", {})
     overrides = JobOverrides(**{**raw_overrides, "process": params(raw_overrides.get("process", {}))})
-    raw_purge = value.pop("purge")
-    purge = JobPurge(
-        **{
-            **raw_purge,
-            "transitions": [
-                PurgeTransition(
-                    **{**t, "source": FilamentRef(**t["source"]), "destination": FilamentRef(**t["destination"])}
-                )
-                for t in raw_purge.get("transitions", [])
-            ],
-        }
-    )
-    # Check dimensions and transitions before loading actual hardware profiles.
-    configure_flush_volumes(
-        {"nozzle_diameter": [None] * len(purge.multipliers), "filament_colour": references},
-        purge.native(references),
-    )
+    purge = read_purge(value.pop("purge"), references)
     job = PrintJob(**value, filaments=filaments, plates=plates, overrides=overrides, purge=purge)
     if not plates or Path(job.filename).name != job.filename or Path(job.filename).suffix != ".3mf":
         raise ValueError("Print jobs require plates and a .3mf output filename")
     relative_path(job.machine_profile)
     relative_path(job.process_profile)
     return job
+
+
+def read_purge(raw: dict[str, object], references: list[FilamentRef]) -> JobPurge:
+    """Load a job's or plate's purge and check its dimensions before loading hardware profiles."""
+    purge = JobPurge(
+        **{
+            **raw,
+            "transitions": [
+                PurgeTransition(
+                    **{**t, "source": FilamentRef(**t["source"]), "destination": FilamentRef(**t["destination"])}
+                )
+                for t in raw.get("transitions", [])
+            ],
+        }
+    )
+    configure_flush_volumes(
+        {"nozzle_diameter": [None] * len(purge.multipliers), "filament_colour": references},
+        purge.native(references),
+    )
+    return purge
 
 
 def resolve_job(job: PrintJob, stock: list[Stock]) -> tuple[PrintLayout, list[Stock]]:
@@ -607,6 +620,9 @@ def read_layout(path: Path) -> PrintLayout:
                         FilamentOverride(**{**o, "filament": FilamentRef(**o["filament"])})
                         for o in row.get("filament_overrides", [])
                     ],
+                    "purge": read_purge(row["purge"], [ResolvedFilament(**f).reference for f in value["filaments"]])
+                    if row.get("purge")
+                    else None,
                 }
             )
             for row in value["plates"]
