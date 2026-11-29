@@ -33,6 +33,8 @@ class GcodeAnalysis:
     feature_lengths_mm: dict[str, dict[int, float]] = field(default_factory=dict)
     feature_mass_g: dict[str, float] = field(default_factory=dict)
     supported_layers: set[int] = field(default_factory=set)
+    # Fastest deposition per feature in each model layer, keyed by the layer's (bottom, top) Z.
+    layer_feature_speeds_mm_s: dict[tuple[float, float], dict[str, float]] = field(default_factory=dict)
     # Used only to check identity of standalone and embedded toolpaths, never manifests.
     digest: str = ""
     footprints: Footprints = field(default_factory=Footprints)
@@ -86,6 +88,9 @@ def analyze_gcode(path: Path, materials: dict[int, Material]) -> GcodeAnalysis:
     densities = diameters = None
     object_label = "Unlabeled model"
     line_width = None
+    feed_mm_min = 0.0
+    pending_z = None
+    speeds = None
     with path.open("rb") as stream:
         for raw in stream:
             digest.update(raw)
@@ -115,6 +120,12 @@ def analyze_gcode(path: Path, materials: dict[int, Material]) -> GcodeAnalysis:
                 if not math.isfinite(height) or height <= 0:
                     raise ValueError("Invalid layer height")
                 result.layer_heights_mm.add(round(height, 3))
+                # A model layer states its Z first; tower and bridge heights inside a layer do not.
+                if pending_z is not None:
+                    speeds = result.layer_feature_speeds_mm_s.setdefault((pending_z - height, pending_z), {})
+                    pending_z = None
+            elif line.startswith(b"; Z_HEIGHT: "):
+                pending_z = float(line.split(b":", 1)[1])
             code = line.split(b";", 1)[0].strip()
             if not code:
                 continue
@@ -145,10 +156,11 @@ def analyze_gcode(path: Path, materials: dict[int, Material]) -> GcodeAnalysis:
             elif command in (b"G0", b"G1", b"G2", b"G3", b"G92"):
                 axes = {
                     m[1].decode("ascii"): float(m[2])
-                    for m in re.finditer(rb"\b([EIJPRXY])([-+]?(?:\d*\.)?\d+)\b", code)
+                    for m in re.finditer(rb"\b([EFIJPRXY])([-+]?(?:\d*\.)?\d+)\b", code)
                 }
                 if any(not math.isfinite(v) for v in axes.values()):
                     raise ValueError("Nonfinite toolpath coordinate")
+                feed_mm_min = axes.get("F", feed_mm_min)
                 old_x, old_y = x, y
                 if absolute_xy or command == b"G92":
                     x, y = axes.get("X", x), axes.get("Y", y)
@@ -202,6 +214,8 @@ def analyze_gcode(path: Path, materials: dict[int, Material]) -> GcodeAnalysis:
                 ]
                 lengths = result.feature_lengths_mm.setdefault(feature, {})
                 lengths[slot] = lengths.get(slot, 0) + axes["E"]
+                if speeds is not None:
+                    speeds[feature] = max(speeds.get(feature, 0.0), feed_mm_min / 60)
                 if feature in ("Support", "Support interface"):
                     result.supported_layers.add(layer)
     used_slots = {slot for lengths in result.feature_lengths_mm.values() for slot in lengths}

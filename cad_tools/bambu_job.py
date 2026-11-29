@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import tomllib
@@ -47,6 +48,16 @@ class FilamentRef:
 
 type PrintSettings = dict[str, str | FilamentRef]
 SUPPORT_MATERIAL_KEYS = {"support_filament", "support_interface_filament"}
+# G-code features whose speed a band's region setting bounds.
+FEATURE_SPEEDS = {
+    "Bridge": "bridge_speed",
+    "Gap infill": "gap_infill_speed",
+    "Inner wall": "inner_wall_speed",
+    "Internal solid infill": "internal_solid_infill_speed",
+    "Outer wall": "outer_wall_speed",
+    "Sparse infill": "sparse_infill_speed",
+    "Top surface": "top_surface_speed",
+}
 # Studio's assemble-list part subtypes: a modifier prints nothing and applies its
 # part settings to the host volumes it overlaps.
 PART_SUBTYPES = ("normal_part", "modifier_part")
@@ -114,9 +125,35 @@ class PrintObject:
 
 @dataclass(frozen=True)
 class LayerRange:
+    """A height band of every object on a plate: Studio's height range modifier.
+
+    Studio applies a band's layer height and its region settings, such as wall and infill speeds;
+    PrintObject.cpp region_config_from_model_volume silently drops object and print settings such as
+    travel speed, and read_job accepts them, having no list of Studio's region keys. The slice check
+    bounds only the features in FEATURE_SPEEDS; overhang walls and floating vertical shells, whose
+    speeds mix several settings, go unchecked. Studio reads a layer height from every range (Slicing.cpp
+    layer_height_profile_from_ranges), so a band without one takes its plate's.
+    """
+
     min_z_mm: float
     max_z_mm: float
-    layer_height_mm: float
+    layer_height_mm: float | None = None
+    print_params: PrintSettings = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        bounds = (self.min_z_mm, self.max_z_mm)
+        if not all(isinstance(v, int | float) and math.isfinite(v) for v in bounds) or not 0 <= bounds[0] < bounds[1]:
+            raise ValueError(f"Layer range {bounds} must be finite, nonnegative and ascending")
+        if self.layer_height_mm is not None and (
+            not isinstance(self.layer_height_mm, int | float)
+            or not math.isfinite(self.layer_height_mm)
+            or self.layer_height_mm <= 0
+        ):
+            raise ValueError(f"Layer range {bounds} needs a positive layer height")
+        if self.layer_height_mm is None and not self.print_params:
+            raise ValueError(f"Layer range {bounds} needs a layer height, settings or both")
+        if "layer_height" in self.print_params:
+            raise ValueError(f"Layer range {bounds} sets its layer height with layer_height_mm")
 
 
 @dataclass(frozen=True)
@@ -147,6 +184,12 @@ class PrintPlate:
     def __post_init__(self) -> None:
         if not math.isfinite(self.minimum_clearance_mm) or self.minimum_clearance_mm < 0:
             raise ValueError("Plate clearance must be finite and nonnegative")
+        if any(above.min_z_mm < below.max_z_mm for below, above in itertools.pairwise(self.layer_ranges)):
+            raise ValueError(f"Plate {self.name}: layer ranges must ascend without overlapping")
+        if any(b.layer_height_mm is None for b in self.layer_ranges) and any(
+            "layer_height" in o.print_params for o in self.objects
+        ):
+            raise ValueError(f"Plate {self.name}: a layer range without a height takes the plate's, not an object's")
         targets = [o.filament for o in self.filament_overrides]
         if len(set(targets)) != len(targets):
             raise ValueError(f"Plate {self.name}: filament overrides need distinct filaments")
@@ -381,7 +424,8 @@ def read_job(path: Path) -> PrintJob:
     """Load type/color material identities; numeric filament IDs belong to Studio.
 
     Profile paths are relative to Studio's profile root; mesh paths are relative
-    to the supplied mesh root. Coordinates are mesh-origin translations.
+    to the supplied mesh root. Coordinates are mesh-origin translations. Top-level
+    layer_ranges apply to every plate without its own layer_ranges.
     """
     if path.stat().st_size > 1024 * 1024:
         raise ValueError("Oversized print job")
@@ -405,6 +449,10 @@ def read_job(path: Path) -> PrintJob:
                 raise ValueError(f"Unknown support material: {ref}")
         return parsed
 
+    def layer_ranges(bands: list[dict[str, object]]) -> list[LayerRange]:
+        return [LayerRange(**{**band, "print_params": params(band.get("print_params", {}))}) for band in bands]
+
+    job_ranges = layer_ranges(value.pop("layer_ranges", []))
     plates = []
     for row in value.pop("plates"):
         objects = []
@@ -454,17 +502,7 @@ def read_job(path: Path) -> PrintJob:
                     )
                     for part in group.parts
                 )
-        ranges = [LayerRange(**band) for band in row.pop("layer_ranges", [])]
-        previous = 0
-        for band in ranges:
-            if (
-                not all(math.isfinite(v) for v in asdict(band).values())
-                or band.min_z_mm != previous
-                or band.max_z_mm <= band.min_z_mm
-                or band.layer_height_mm <= 0
-            ):
-                raise ValueError("Layer ranges must be positive, contiguous and start at zero")
-            previous = band.max_z_mm
+        ranges = layer_ranges(row.pop("layer_ranges")) if "layer_ranges" in row else job_ranges
         filament_overrides = [
             FilamentOverride(**{**o, "filament": FilamentRef(**o["filament"])})
             for o in row.pop("filament_overrides", [])
@@ -561,7 +599,10 @@ def read_layout(path: Path) -> PrintLayout:
                         )
                         for obj in row["objects"]
                     ],
-                    "layer_ranges": [LayerRange(**band) for band in row["layer_ranges"]],
+                    "layer_ranges": [
+                        LayerRange(**{**band, "print_params": read_settings(band["print_params"])})
+                        for band in row["layer_ranges"]
+                    ],
                     "filament_overrides": [
                         FilamentOverride(**{**o, "filament": FilamentRef(**o["filament"])})
                         for o in row.get("filament_overrides", [])
@@ -571,20 +612,6 @@ def read_layout(path: Path) -> PrintLayout:
             for row in value["plates"]
         ],
     )
-
-
-def model_layers(path: Path) -> list[tuple[float, float]]:
-    """Read model layer-change metadata, excluding thicker tower/bridge comments."""
-    result = []
-    pending_z = None
-    with path.open() as stream:
-        for line in stream:
-            if line.startswith("; Z_HEIGHT: "):
-                pending_z = float(line.split(":", 1)[1])
-            elif pending_z is not None and line.startswith("; LAYER_HEIGHT: "):
-                result.append((pending_z, float(line.split(":", 1)[1])))
-                pending_z = None
-    return result
 
 
 def printable_bounds(machine: dict[str, object], extruders: set[int]) -> tuple[float, ...]:
@@ -621,10 +648,14 @@ def plate_labels_config(path: Path, plates: list[PrintPlate]) -> bytes:
     return ET.tostring(config, encoding="utf-8", xml_declaration=True)
 
 
-def layer_ranges_config(path: Path, plates: list[PrintPlate]) -> ET.Element:
+def layer_ranges_config(path: Path, plates: list[PrintPlate], process: dict[str, object], job: PrintJob) -> ET.Element:
     """Map plate ranges to Studio's 1-based model indices, not 3MF resource IDs.
 
-    Native height-range format: BambuStudio bbs_3mf.cpp, _add_layer_config_ranges_file_to_archive.
+    process is the resolved process profile. A band's value fills every extruder and hotend
+    variant of the profile's array setting: PrintObject.cpp apply_to_print_region_config copies a
+    range's array by variant index (ConfigOptionVector::set_to_index), so a single value reaches
+    only the first variant and the other extruder keeps the profile's speeds. Native height-range
+    format: BambuStudio bbs_3mf.cpp, _add_layer_config_ranges_file_to_archive.
     """
     with zipfile.ZipFile(path) as archive:
         model = ET.fromstring(archive_metadata(archive, "3D/3dmodel.model"))
@@ -637,11 +668,19 @@ def layer_ranges_config(path: Path, plates: list[PrintPlate]) -> ET.Element:
     for plate, saved in zip(plates, config.findall("plate"), strict=True):
         if not plate.layer_ranges:
             continue
+        job_height = job.native_overrides.process.get("layer_height", process["layer_height"])
+        plate_height = str(plate.print_params.get("layer_height", job_height))
         for instance in saved.findall("model_instance"):
             obj = ET.SubElement(result, "object", id=indices[metadata(instance)["object_id"]])
             for segment in plate.layer_ranges:
                 span = ET.SubElement(obj, "range", min_z=str(segment.min_z_mm), max_z=str(segment.max_z_mm))
-                ET.SubElement(span, "option", opt_key="layer_height").text = str(segment.layer_height_mm)
+                height = plate_height if segment.layer_height_mm is None else str(segment.layer_height_mm)
+                options = {"layer_height": height} | native_settings(segment.print_params, job.references)
+                for key, value in options.items():
+                    variants = process.get(key)
+                    ET.SubElement(span, "option", opt_key=key).text = (
+                        ",".join([value] * len(variants)) if isinstance(variants, list) else value
+                    )
     return result
 
 
@@ -676,23 +715,27 @@ def validate_project(
     job: PrintJob,
 ) -> None:
     """Reopen parts, assignments, plate membership and actual transformed mesh bounds."""
-    expected_ranges = layer_ranges_config(path, plates)
+    expected_ranges = layer_ranges_config(path, plates, process, job)
     tower_x, tower_y = tower_coordinates(plates)
     with zipfile.ZipFile(path) as archive:
         if len(expected_ranges):
             saved_ranges = ET.fromstring(archive_metadata(archive, LAYER_RANGES_FILE))
 
-            # Studio changes whitespace and float spelling when saving.
-            def ranges(tree: ET.Element) -> dict[str, list[tuple[float, float, float]]]:
+            # Studio changes whitespace, float spelling and option order when saving.
+            def ranges(tree: ET.Element) -> dict[str, list[dict[str, object]]]:
                 return {
                     obj.attrib["id"]: [
-                        (float(span.attrib["min_z"]), float(span.attrib["max_z"]), float(span.find("option").text))
+                        {
+                            "min_z": span.attrib["min_z"],
+                            "max_z": span.attrib["max_z"],
+                            "options": {option.attrib["opt_key"]: option.text for option in span.findall("option")},
+                        }
                         for span in obj.findall("range")
                     ]
                     for obj in tree.findall("object")
                 }
 
-            if ranges(saved_ranges) != ranges(expected_ranges):
+            if not same_setting(ranges(saved_ranges), ranges(expected_ranges)):
                 raise ValueError("Project lost layer ranges")
         settings = json.loads(archive_metadata(archive, "Metadata/project_settings.config"))
         validate_flush_volumes(settings)
@@ -934,14 +977,29 @@ def validate_slice(
             minimum_clearance_checked_mm=planned.minimum_clearance_mm,
         )
         plates.append(summary)
-        if planned.layer_ranges:
-            layers = model_layers(directory / f"plate_{number}.gcode")
-            for z, height in layers:
-                segment = next((s for s in planned.layer_ranges if s.min_z_mm < z <= s.max_z_mm + 0.001), None)
-                if segment is None:
-                    continue  # Outside authored bands, the process/object layer height applies.
-                if not math.isclose(height, segment.layer_height_mm, abs_tol=0.001):
-                    raise ValueError(f"Incorrect layer height at Z={z}: {height}")
+        # A modifier's own settings override a band's inside it.
+        modified = {key for o in planned.objects if o.subtype == "modifier_part" for key in o.part_params}
+        limits = [
+            {
+                feature: float(segment.print_params[key])
+                for feature, key in FEATURE_SPEEDS.items()
+                if key in segment.print_params and key not in modified
+            }
+            for segment in planned.layer_ranges
+        ]
+        # Studio fixes the first layer's height and speeds. A layer crossing a band's edge takes either
+        # side's settings; outside the bands, the process and object settings apply. Cooling and
+        # volumetric limits only slow a feature, so a band's speed bounds it.
+        for (bottom, top), speeds in list(analysis.layer_feature_speeds_mm_s.items())[1:]:
+            for segment, limit in zip(planned.layer_ranges, limits, strict=True):
+                if not segment.min_z_mm - 0.001 <= bottom < top <= segment.max_z_mm + 0.001:
+                    continue
+                if segment.layer_height_mm is not None and not math.isclose(
+                    top - bottom, segment.layer_height_mm, abs_tol=0.001
+                ):
+                    raise ValueError(f"Incorrect layer height at Z={top}: {top - bottom}")
+                if fast := {f: v for f, v in speeds.items() if f in limit and v > limit[f] + 0.01}:
+                    raise ValueError(f"Layer at Z={top} on plate {number} exceeds its band's speeds: {fast}")
         model_slots = {
             slot
             for feature, lengths in analysis.feature_lengths_mm.items()
@@ -1077,7 +1135,9 @@ def build_job(
     replacements = {"Metadata/model_settings.config": plate_labels_config(raw, plates)}
     if any(plate.layer_ranges for plate in plates):
         replacements[LAYER_RANGES_FILE] = ET.tostring(
-            layer_ranges_config(raw, plates), encoding="utf-8", xml_declaration=True
+            layer_ranges_config(raw, plates, process, job),
+            encoding="utf-8",
+            xml_declaration=True,
         )
     package_project(raw, directory / job.filename, job.patch(plan), replacements)
     validate_project(
