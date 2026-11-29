@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,11 +27,15 @@ def studio_version(studio: Path) -> str:
 
     Bambu Studio has no advertised --version flag. Do not infer the version from
     the installation directory: custom executables may have unrelated names.
-    Even --help writes result.json, so isolate its working directory.
+    Even --help writes result.json, so each call gets its own working
+    directory: jobs slicing concurrently would interleave their banners.
     """
-    directory = workspace_root() / "bambu-version"
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / "help.log").open("w+", encoding="utf-8") as output:
+    root = workspace_root()
+    root.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory(prefix="bambu-version-", dir=root) as directory,
+        (Path(directory) / "help.log").open("w+", encoding="utf-8") as output,
+    ):
         subprocess.run(
             headless_command(studio.absolute(), "--help"),
             cwd=directory,
