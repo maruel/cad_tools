@@ -59,8 +59,9 @@ FEATURE_SPEEDS = {
     "Top surface": "top_surface_speed",
 }
 # Studio's assemble-list part subtypes: a modifier prints nothing and applies its
-# part settings to the host volumes it overlaps.
-PART_SUBTYPES = ("normal_part", "modifier_part")
+# part settings to the host volumes it overlaps; a support blocker prints nothing
+# and keeps automatic supports out of the volume it covers.
+PART_SUBTYPES = ("normal_part", "modifier_part", "support_blocker")
 
 
 def read_settings(settings: dict[str, object]) -> PrintSettings:
@@ -489,9 +490,11 @@ def read_job(path: Path) -> PrintJob:
                     raise ValueError(f"Unknown part subtype: {part.subtype}")
                 if (part.subtype != "normal_part" or part.print_params) and len(group.parts) == 1:
                     raise ValueError(f"Part settings and modifiers need a multi-part object: {part.path}")
-                # Studio writes the object's extruder onto a modifier, so a different filament would recolor.
-                if part.subtype == "modifier_part" and (not hosts or part.filament != hosts[0].filament):
-                    raise ValueError(f"Modifier {part.path} must share its host part's filament")
+                # Studio writes the object's extruder onto a modifier or blocker; a different filament would recolor.
+                if part.subtype != "normal_part" and (not hosts or part.filament != hosts[0].filament):
+                    raise ValueError(f"{part.subtype} {part.path} must share its host part's filament")
+                if part.subtype == "support_blocker" and part.print_params:
+                    raise ValueError(f"Support blocker {part.path} applies no settings")
             for xy in group.placements_xy:
                 if len(xy) != 2 or any(not math.isfinite(v) for v in xy):
                     raise ValueError(f"Invalid XY placement: {xy}")
@@ -892,7 +895,9 @@ def validate_project(
                     part_overrides = {key: value for key, value in info.items() if key in process_keys}
                     if not same_setting(part_overrides, native_settings(matches[0].part_params, job.references)):
                         raise ValueError(f"Unexpected part print overrides on {source_name}: {part_overrides}")
-                    actual_parts.append((matches[0].path, int(info.get("extruder", obj_meta.get("extruder", "0")))))
+                    # A support blocker prints nothing; Studio saves it with or without an extruder.
+                    if matches[0].subtype != "support_blocker":
+                        actual_parts.append((matches[0].path, int(info.get("extruder", obj_meta.get("extruder", "0")))))
                     expected_overrides.append(
                         native_settings(plate.print_params | matches[0].print_params, job.references)
                     )
@@ -901,7 +906,10 @@ def validate_project(
                     not same_setting(overrides, expected) for expected in expected_overrides
                 ):
                     raise ValueError(f"Unexpected object print overrides: {overrides}")
-            if sorted(actual_parts) != sorted((o.path, job.references.index(o.filament) + 1) for o in plate.objects):
+            expected_parts = [
+                (o.path, job.references.index(o.filament) + 1) for o in plate.objects if o.subtype != "support_blocker"
+            ]
+            if sorted(actual_parts) != sorted(expected_parts):
                 raise ValueError("Incorrect per-part filament assignments")
 
 
